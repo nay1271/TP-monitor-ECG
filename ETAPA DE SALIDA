@@ -1,0 +1,338 @@
+/*
+  TP Etapa de salida - Punto 3
+  Arduino UNO + OLED SSD1306 SPI 128x64
+  ECG en A0.
+  Frecuencia de muestreo: 1000 Hz.
+  Programa didactico, no es equipamiento medico.
+*/
+
+#include <TimerOne.h>
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+#define OLED_RESET 8
+#define OLED_DC 9
+#define OLED_CS 10
+
+const uint8_t PIN_ECG = A0;
+const uint8_t ANCHO = 128;
+const uint8_t ALTO = 64;
+
+Adafruit_SSD1306 pantalla(ANCHO, ALTO, &SPI,
+                         OLED_DC, OLED_RESET, OLED_CS);
+
+// Configuracion
+const unsigned long PERIODO_US = 1000UL;
+const unsigned long CALIBRACION_MS = 5000UL;
+const unsigned long REFRACTARIO_MS = 300UL;
+const unsigned long SIN_SENAL_MS = 2500UL;
+const unsigned long VENTANA_MS = 8000UL;
+const unsigned long ACTUALIZACION_OLED_MS = 200UL;
+const unsigned long ACTUALIZACION_SERIE_MS = 500UL;
+
+const uint8_t PASO_GRAFICO_MS = 10;
+const uint8_t MAX_LATIDOS = 32;
+
+// Variables compartidas
+volatile unsigned long relojMuestrasMs = 0;
+volatile unsigned long inicioCalibracionMs = 0;
+
+volatile uint16_t minimoADC = 1023;
+volatile uint16_t maximoADC = 0;
+volatile uint16_t umbralAlto = 0;
+volatile uint16_t umbralBajo = 0;
+
+volatile bool calibrado = false;
+volatile bool arribaUmbral = false;
+
+volatile unsigned long ultimoQRS = 0;
+volatile unsigned long latidos[MAX_LATIDOS];
+
+volatile uint8_t proximoLatido = 0;
+volatile uint8_t cantidadLatidos = 0;
+
+volatile uint8_t grafico[128];
+volatile uint8_t proximoPunto = 0;
+volatile uint8_t cantidadPuntos = 0;
+
+uint8_t contadorGrafico = 0;
+
+unsigned long anteriorOLED = 0;
+unsigned long anteriorSerie = 0;
+
+// Adquisicion de la señal
+void tomarMuestra() {
+
+  // Inversion digital del ECG
+  uint16_t muestra = 1023 - analogRead(PIN_ECG);
+
+  unsigned long ahora = ++relojMuestrasMs;
+
+  // Calibracion automatica
+  if (!calibrado) {
+
+    if (muestra < minimoADC)
+      minimoADC = muestra;
+
+    if (muestra > maximoADC)
+      maximoADC = muestra;
+
+    if (ahora - inicioCalibracionMs >= CALIBRACION_MS) {
+
+      uint16_t rango = maximoADC - minimoADC;
+
+      if (rango >= 25) {
+
+        umbralAlto = minimoADC +
+                     (uint32_t)rango * 60UL / 100UL;
+
+        umbralBajo = minimoADC +
+                     (uint32_t)rango * 40UL / 100UL;
+
+        calibrado = true;
+
+      } else {
+
+        minimoADC = 1023;
+        maximoADC = 0;
+        inicioCalibracionMs = ahora;
+      }
+    }
+
+  } else {
+
+    // Deteccion de complejos QRS
+    if (!arribaUmbral && muestra >= umbralAlto) {
+
+      arribaUmbral = true;
+
+      if (ultimoQRS == 0 ||
+          ahora - ultimoQRS >= REFRACTARIO_MS) {
+
+        ultimoQRS = ahora;
+
+        latidos[proximoLatido] = ahora;
+
+        proximoLatido =
+          (proximoLatido + 1) & (MAX_LATIDOS - 1);
+
+        if (cantidadLatidos < MAX_LATIDOS)
+          cantidadLatidos++;
+      }
+
+    } else if (arribaUmbral && muestra <= umbralBajo) {
+
+      arribaUmbral = false;
+    }
+  }
+
+  // Guardar puntos para la grafica
+  if (++contadorGrafico >= PASO_GRAFICO_MS) {
+
+    contadorGrafico = 0;
+
+    grafico[proximoPunto] = (uint8_t)(muestra >> 2);
+
+    proximoPunto = (proximoPunto + 1) & 127;
+
+    if (cantidadPuntos < 128)
+      cantidadPuntos++;
+  }
+}
+
+// Calculo de frecuencia cardiaca
+float calcularBPM() {
+
+  unsigned long ahora, ultimo;
+  unsigned long primero = 0;
+  unsigned long final = 0;
+
+  uint8_t encontrados = 0;
+
+  noInterrupts();
+
+  ahora = relojMuestrasMs;
+  ultimo = ultimoQRS;
+
+  uint8_t n = cantidadLatidos;
+
+  uint8_t inicio =
+    (proximoLatido + MAX_LATIDOS - n)
+    & (MAX_LATIDOS - 1);
+
+  for (uint8_t i = 0; i < n; i++) {
+
+    unsigned long t =
+      latidos[(inicio + i) & (MAX_LATIDOS - 1)];
+
+    if (ahora - t <= VENTANA_MS) {
+
+      if (encontrados == 0)
+        primero = t;
+
+      final = t;
+      encontrados++;
+    }
+  }
+
+  interrupts();
+
+  if (!calibrado ||
+      ultimo == 0 ||
+      ahora - ultimo > SIN_SENAL_MS ||
+      encontrados < 2 ||
+      final == primero) {
+
+    return -1.0f;
+  }
+
+  return 60000.0f * (encontrados - 1)
+         / (final - primero);
+}
+
+// Escalado vertical de la señal
+int16_t posicionY(uint8_t dato,
+                  uint16_t minADC,
+                  uint16_t maxADC) {
+
+  long centro = ((long)minADC + maxADC) / 2;
+  long rango = (long)maxADC - minADC;
+
+  if (rango < 1)
+    rango = 1;
+
+  long valor = (long)dato * 4L;
+
+  const float ganancia = 1.2f;
+
+  float amplificado =
+    centro + (valor - centro) * ganancia;
+
+  long escala =
+    (long)((amplificado - centro) * 43.0f / rango);
+
+  long y = 42 - escala;
+
+  return (int16_t)constrain(y, 19L, 63L);
+}
+
+// Visualizacion en la OLED
+void dibujarOLED(float bpm) {
+
+  uint16_t mini, maxi;
+  uint8_t n, inicio;
+  bool listo;
+
+  noInterrupts();
+
+  mini = minimoADC;
+  maxi = maximoADC;
+  n = cantidadPuntos;
+  inicio = (proximoPunto + 128 - n) & 127;
+  listo = calibrado;
+
+  interrupts();
+
+  pantalla.clearDisplay();
+
+  pantalla.setTextColor(SSD1306_WHITE);
+  pantalla.setTextSize(2);
+  pantalla.setCursor(0, 0);
+
+  pantalla.print(F("BPM:"));
+
+  if (!listo || bpm < 0)
+    pantalla.print(F("---"));
+  else
+    pantalla.print(bpm, 0);
+
+  // Separacion entre BPM y ECG
+  pantalla.drawFastHLine(0, 16, 128, SSD1306_WHITE);
+
+  // Dibujar la señal cardiaca
+  if (n >= 2 && maxi > mini) {
+
+    uint8_t previo = grafico[inicio];
+
+    for (uint8_t x = 1; x < n; x++) {
+
+      uint8_t actual =
+        grafico[(inicio + x) & 127];
+
+      int16_t yAnterior =
+        posicionY(previo, mini, maxi);
+
+      int16_t yActual =
+        posicionY(actual, mini, maxi);
+
+      pantalla.drawLine(
+        x - 1, yAnterior,
+        x, yActual,
+        SSD1306_WHITE
+      );
+
+      previo = actual;
+    }
+  }
+
+  pantalla.display();
+}
+
+// Configuracion inicial
+void setup() {
+
+  pinMode(PIN_ECG, INPUT);
+
+  Serial.begin(115200);
+
+  SPI.begin();
+
+  if (!pantalla.begin(SSD1306_SWITCHCAPVCC)) {
+
+    Serial.println(F("Error al inicializar OLED"));
+
+    while (true) {}
+  }
+
+  pantalla.clearDisplay();
+
+  pantalla.setTextSize(1);
+  pantalla.setTextColor(SSD1306_WHITE);
+
+  pantalla.setCursor(0, 0);
+  pantalla.println(F("ECG - Iniciando"));
+  pantalla.println(F("Calibracion: 5 s"));
+
+  pantalla.display();
+
+  Timer1.initialize(PERIODO_US);
+  Timer1.attachInterrupt(tomarMuestra);
+}
+
+// Programa principal
+void loop() {
+
+  unsigned long ahora = millis();
+
+  if (ahora - anteriorOLED >= ACTUALIZACION_OLED_MS) {
+
+    anteriorOLED = ahora;
+
+    dibujarOLED(calcularBPM());
+  }
+
+  if (ahora - anteriorSerie >= ACTUALIZACION_SERIE_MS) {
+
+    anteriorSerie = ahora;
+
+    float bpm = calcularBPM();
+
+    Serial.print(F("BPM: "));
+
+    if (bpm < 0)
+      Serial.println(F("---"));
+    else
+      Serial.println(bpm, 1);
+  }
+}
