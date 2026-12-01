@@ -1,0 +1,188 @@
+/*
+  TP Etapa de salida - Punto 4
+  ARDUINO RECEPTOR
+  Arduino UNO + OLED SSD1306 SPI 128x64.
+  Pantalla de 7 pines.
+*/
+
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+#define OLED_RESET 8
+#define OLED_DC 9
+#define OLED_CS 10
+
+const uint8_t ANCHO = 128;
+const uint8_t ALTO = 64;
+
+Adafruit_SSD1306 pantalla(ANCHO, ALTO, &SPI,
+                         OLED_DC, OLED_RESET, OLED_CS);
+
+const unsigned long TIMEOUT_ENLACE_MS = 2500UL;
+const unsigned long TIMEOUT_TRAMA_MS = 100UL;
+const unsigned long REFRESCO_OLED_MS = 200UL;
+
+// Variables para recibir los datos
+char datos[6];
+
+uint8_t posicion = 0;
+
+bool recibiendo = false;
+bool enlaceActivo = false;
+bool bpmDisponible = false;
+
+uint16_t bpmRecibido = 0;
+
+unsigned long inicioTrama = 0;
+unsigned long ultimoMensajeValido = 0;
+unsigned long ultimaOLED = 0;
+
+// Verificar si un caracter es numerico
+bool esDigito(char c) {
+
+  return c >= '0' && c <= '9';
+}
+
+// Validacion de la trama recibida
+void validarTrama(unsigned long ahora) {
+
+  if (posicion != 6 || datos[3] != ',')
+    return;
+
+  if (!esDigito(datos[0]) ||
+      !esDigito(datos[1]) ||
+      !esDigito(datos[2]) ||
+      !esDigito(datos[4]) ||
+      !esDigito(datos[5]))
+    return;
+
+  uint8_t c = datos[0] - '0';
+  uint8_t d = datos[1] - '0';
+  uint8_t u = datos[2] - '0';
+
+  uint8_t controlRecibido =
+    (datos[4] - '0') * 10 +
+    (datos[5] - '0');
+
+  uint8_t controlCalculado =
+    (c + d + u) % 100;
+
+  if (controlRecibido != controlCalculado)
+    return;
+
+  uint16_t valor = c * 100 + d * 10 + u;
+
+  if (valor != 0 && (valor < 30 || valor > 220))
+    return;
+
+  bpmRecibido = valor;
+  bpmDisponible = valor != 0;
+  enlaceActivo = true;
+
+  ultimoMensajeValido = ahora;
+}
+
+// Recepcion de los datos
+void recibirDatos(unsigned long ahora) {
+
+  while (Serial.available() > 0) {
+
+    char caracter = (char)Serial.read();
+
+    if (caracter == '@') {
+
+      recibiendo = true;
+      posicion = 0;
+      inicioTrama = ahora;
+
+    } else if (recibiendo && caracter == '\n') {
+
+      validarTrama(ahora);
+      recibiendo = false;
+
+    } else if (recibiendo &&
+               posicion < sizeof(datos)) {
+
+      datos[posicion++] = caracter;
+
+    } else {
+
+      recibiendo = false;
+    }
+  }
+
+  if (recibiendo &&
+      ahora - inicioTrama > TIMEOUT_TRAMA_MS) {
+
+    recibiendo = false;
+  }
+}
+
+// Visualizacion en la pantalla OLED
+void dibujarOLED(unsigned long ahora) {
+
+  pantalla.clearDisplay();
+
+  pantalla.setTextColor(SSD1306_WHITE);
+  pantalla.setTextSize(1);
+  pantalla.setCursor(0, 0);
+
+  pantalla.println(F("RECEPTOR ECG"));
+
+  pantalla.drawFastHLine(
+    0, 13, ANCHO, SSD1306_WHITE
+  );
+
+  if (!enlaceActivo ||
+      ahora - ultimoMensajeValido > TIMEOUT_ENLACE_MS) {
+
+    pantalla.setCursor(0, 24);
+
+    pantalla.println(F("Sin comunicacion"));
+
+  } else {
+
+    pantalla.setTextSize(2);
+    pantalla.setCursor(0, 24);
+
+    pantalla.print(F("BPM:"));
+
+    if (bpmDisponible)
+      pantalla.print(bpmRecibido);
+    else
+      pantalla.print(F("---"));
+  }
+
+  pantalla.display();
+}
+
+// Configuracion inicial
+void setup() {
+
+  Serial.begin(115200);
+
+  SPI.begin();
+
+  if (!pantalla.begin(SSD1306_SWITCHCAPVCC)) {
+
+    while (true) {}
+  }
+
+  dibujarOLED(millis());
+}
+
+// Programa principal
+void loop() {
+
+  unsigned long ahora = millis();
+
+  recibirDatos(ahora);
+
+  if (ahora - ultimaOLED >= REFRESCO_OLED_MS) {
+
+    ultimaOLED = ahora;
+
+    dibujarOLED(ahora);
+  }
+}
